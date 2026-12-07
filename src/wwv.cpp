@@ -1,4 +1,16 @@
+#include <cerrno>
+#include <charconv>
+#include <chrono>
+#include <climits>
+#include <csignal>
 #include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <optional>
+#include <string_view>
+
+#include <poll.h>
+#include <unistd.h>
 #include <iostream>
 #include <iomanip>
 #include <cmath>
@@ -180,55 +192,73 @@ void processIncomingSample(short sample)
     }
 }
 
-void parseTimeCode(std::deque<char>& timeCodeSeen)
+// The R pattern begins at the preceding second's 100 Hz pulse and ends
+// immediately before the first data pulse, 1.030 s into the decoded minute.
+constexpr auto FIRST_DATA_PULSE = std::chrono::milliseconds(1030);
+
+void printUtcTimestamp(std::chrono::sys_time<std::chrono::milliseconds> timestamp)
 {
-    int year = 2000 + 
-        (timeCodeSeen[4] == '1' ? 1 : 0) +
-        (timeCodeSeen[5] == '1' ? 2 : 0) +
-        (timeCodeSeen[6] == '1' ? 4 : 0) +
-        (timeCodeSeen[7] == '1' ? 8 : 0);
-    
-    year += timeCodeSeen[51] == '1' ? 10 : 0;
-    year += timeCodeSeen[52] == '1' ? 20 : 0;
-    year += timeCodeSeen[53] == '1' ? 40 : 0;
-    year += timeCodeSeen[54] == '1' ? 80 : 0;
-    
-    int days = 
-        (timeCodeSeen[30] == '1' ? 1 : 0) +
-        (timeCodeSeen[31] == '1' ? 2 : 0) +
-        (timeCodeSeen[32] == '1' ? 4 : 0) +
-        (timeCodeSeen[33] == '1' ? 8 : 0) +
-            
-        (timeCodeSeen[35] == '1' ? 10 : 0) +
-        (timeCodeSeen[36] == '1' ? 20 : 0) +
-        (timeCodeSeen[37] == '1' ? 40 : 0) +
-        (timeCodeSeen[38] == '1' ? 80 : 0) +
-            
-        (timeCodeSeen[40] == '1' ? 100 : 0) +
-        (timeCodeSeen[41] == '1' ? 200 : 0);
-    
-    std::cout << "Date: " << "Day " << days << " of year " << year << std::endl;
-    
-    int hours = 
-        (timeCodeSeen[20] == '1' ? 1 : 0) +
-        (timeCodeSeen[21] == '1' ? 2 : 0) +
-        (timeCodeSeen[22] == '1' ? 4 : 0) +
-        (timeCodeSeen[23] == '1' ? 8 : 0) +
-            
-        (timeCodeSeen[25] == '1' ? 10 : 0) +
-        (timeCodeSeen[26] == '1' ? 20 : 0);
-    
-    int minutes = 
-        (timeCodeSeen[10] == '1' ? 1 : 0) +
-        (timeCodeSeen[11] == '1' ? 2 : 0) +
-        (timeCodeSeen[12] == '1' ? 4 : 0) +
-        (timeCodeSeen[13] == '1' ? 8 : 0) +
-            
-        (timeCodeSeen[15] == '1' ? 10 : 0) +
-        (timeCodeSeen[16] == '1' ? 20 : 0) +
-        (timeCodeSeen[17] == '1' ? 40 : 0);
-    
-    std::cout << "Time (UTC): " << hours << ":" << std::setfill('0') << std::setw(2) << minutes << std::endl;
+    const auto seconds = std::chrono::floor<std::chrono::seconds>(timestamp);
+    const auto millis = (timestamp - seconds).count();
+    const std::time_t time = std::chrono::system_clock::to_time_t(seconds);
+    std::tm utc{};
+    gmtime_r(&time, &utc);
+    std::cout << std::put_time(&utc, "%Y-%m-%d %H:%M:%S") << '.'
+              << std::setfill('0') << std::setw(3) << millis << " UTC";
+}
+
+bool printTimeCode(
+    const std::deque<char>& timeCodeSeen,
+    std::optional<std::chrono::system_clock::time_point> localMarker)
+{
+    auto digit = [&](int start, int bits) {
+        int value = 0;
+        for (int i = 0; i < bits; ++i)
+            if (timeCodeSeen[start + i] == '1')
+                value += 1 << i;
+        return value;
+    };
+
+    const int yearOnes = digit(4, 4);
+    const int yearTens = digit(51, 4);
+    const int dayOnes = digit(30, 4);
+    const int dayTens = digit(35, 4);
+    const int hourOnes = digit(20, 4);
+    const int minuteOnes = digit(10, 4);
+    if (yearOnes > 9 || yearTens > 9 || dayOnes > 9 || dayTens > 9 ||
+        hourOnes > 9 || minuteOnes > 9)
+        return false;
+
+    const int year = 2000 + yearOnes + 10 * yearTens;
+    const int days = dayOnes + 10 * dayTens + 100 * digit(40, 2);
+    const int hours = hourOnes + 10 * digit(25, 2);
+    const int minutes = minuteOnes + 10 * digit(15, 3);
+    const int daysInYear = std::chrono::year{year}.is_leap() ? 366 : 365;
+    if (days < 1 || days > daysInYear || hours > 23 || minutes > 59)
+        return false;
+
+    std::cout << "Date: Day " << days << " of year " << year << std::endl;
+    std::cout << "Time (UTC): " << hours << ":" << std::setfill('0')
+              << std::setw(2) << minutes << std::endl;
+    if (localMarker)
+    {
+        using namespace std::chrono;
+        const auto wwvMinute = sys_days{std::chrono::year{year}/January/1}
+            + std::chrono::days(days - 1)
+            + std::chrono::hours(hours) + std::chrono::minutes(minutes);
+        const auto estimatedMarker = round<milliseconds>(*localMarker);
+        const auto offset = duration<double>(wwvMinute - estimatedMarker).count();
+
+        std::cout << "WWV frame start: ";
+        printUtcTimestamp(wwvMinute);
+        std::cout << "\nEstimated local clock at marker: ";
+        printUtcTimestamp(estimatedMarker);
+        std::cout << "\nRaw WWV minus local: " << std::showpos << std::fixed
+                  << std::setprecision(3) << offset << " s"
+                  << std::noshowpos << std::defaultfloat << std::setprecision(6)
+                  << std::endl;
+    }
+    return true;
 }
 
 void processMarkers(std::deque<char>& orig, std::deque<char>& processed)
@@ -243,8 +273,46 @@ void processMarkers(std::deque<char>& orig, std::deque<char>& processed)
     }
 }
 
-int main()
+int main(int argc, char* argv[])
 {
+    using Clock = std::chrono::steady_clock;
+    bool whatIf = false;
+    int timeoutSeconds = 0;
+    const auto usageError = [] {
+        std::cerr << "Usage: wwv [--timeout SECONDS] [--what-if]\n";
+        return 1;
+    };
+    for (int i = 1; i < argc; ++i)
+    {
+        const std::string_view option(argv[i]);
+        if (option == "--what-if" && !whatIf)
+        {
+            whatIf = true;
+        }
+        else if (option == "--timeout" && timeoutSeconds == 0 && i + 1 < argc)
+        {
+            const std::string_view value(argv[++i]);
+            const auto end = value.data() + value.size();
+            const auto result = std::from_chars(value.data(), end, timeoutSeconds);
+            if (result.ec != std::errc{} || result.ptr != end || timeoutSeconds <= 0)
+                return usageError();
+        }
+        else
+        {
+            return usageError();
+        }
+    }
+    const bool timed = timeoutSeconds > 0;
+    // Report a closed output pipe as an I/O error.
+    if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR)
+    {
+        std::perror("Configuring output error handling");
+        return 1;
+    }
+
+    const auto deadline = Clock::now() + std::chrono::seconds(timeoutSeconds);
+    bool decoded = false;
+
     short sampleShort = 0;
     std::deque<char> timeCodeSeen;
     
@@ -259,14 +327,69 @@ int main()
     Filter filt(BPF, 255, SAMPLE_RATE, 75, 150);
     if (filt.get_error_flag() != 0)
     {
-        std::cout << "Filter error: " << filt.get_error_flag() << std::endl;
+        std::cerr << "Filter error: " << filt.get_error_flag() << std::endl;
+        return 1;
     }
 
-    //FILE* fp = fopen("tmp.raw", "wb");
-    //assert(fp != nullptr);
-    
-    while (fread((void*)&sampleShort, sizeof(short), 1, stdin) > 0)
+    unsigned char input[4096];
+    size_t offset = 0;
+    size_t end = 0;
+    std::chrono::system_clock::time_point blockReadTime;
+    std::optional<std::chrono::system_clock::time_point> localMarker;
+    while (true)
     {
+        if (end - offset < sizeof(sampleShort))
+        {
+            // Preserve a partial sample if a pipe returned an odd byte count.
+            const size_t remaining = end - offset;
+            std::memmove(input, input + offset, remaining);
+            offset = 0;
+            end = remaining;
+
+            if (timed)
+            {
+                const auto left = deadline - Clock::now();
+                if (left <= Clock::duration::zero())
+                    break;
+                const auto millis = std::chrono::ceil<std::chrono::milliseconds>(left);
+                pollfd ready{STDIN_FILENO, POLLIN, 0};
+                const int result = poll(&ready, 1, millis.count() > INT_MAX
+                    ? INT_MAX : static_cast<int>(millis.count()));
+                if (result == 0 || (result < 0 && errno == EINTR))
+                    continue;
+                if (result < 0)
+                {
+                    std::perror("Waiting for audio input");
+                    return 1;
+                }
+            }
+
+            const ssize_t count = read(STDIN_FILENO, input + end, sizeof(input) - end);
+            if (count < 0)
+            {
+                if (errno == EINTR)
+                    continue;
+                std::perror("Reading audio input");
+                return 1;
+            }
+            if (count == 0)
+            {
+                if (remaining != 0)
+                {
+                    std::cerr << "Audio input ended with an incomplete sample.\n";
+                    return 1;
+                }
+                break;
+            }
+            if (whatIf)
+                blockReadTime = std::chrono::system_clock::now();
+            end += count;
+            if (end < sizeof(sampleShort))
+                continue;
+        }
+
+        std::memcpy(&sampleShort, input + offset, sizeof(sampleShort));
+        offset += sizeof(sampleShort);
         // Block DC and amplify signal so that the decoder can pick it up.
         float blockedAudio = dcBlocker((double)sampleShort / SHRT_MAX);
         
@@ -277,8 +400,6 @@ int main()
         auto multiplier = cycfi::q::lin_double(dbRequiredtoAdd);
 
         sampleShort *= multiplier;
-        
-        //fwrite(&sampleShort, sizeof(short), 1, fp);
         
         processIncomingSample(sampleShort);
         
@@ -294,6 +415,17 @@ int main()
                     int numCarriersToPop = 0;
                     if (fuzzyMatch(carriersSeen, ReferenceMarkerProcessed))
                     {
+                        if (whatIf)
+                        {
+                            // Estimate the time of the sample just after R.
+                            // Stdin supplies no hardware capture timestamps.
+                            constexpr auto samplePeriod = std::chrono::microseconds(
+                                1000000 / SAMPLE_RATE);
+                            const auto samplesAfter = (end - offset) / sizeof(sampleShort);
+                            localMarker = blockReadTime
+                                - samplePeriod * static_cast<long>(samplesAfter)
+                                + samplePeriod - FIRST_DATA_PULSE;
+                        }
                         // Seen reference marker, now listen for first data bits
                         dataBitsRemaining = 8;
                         positionsRemaining = 5; // Expecting five more position bits
@@ -365,7 +497,21 @@ int main()
                                 // We should have a full timecode now, print it out for now
                                 // TBD: do other things with it (e.g. generate Unix timestamp, inject into chrony)
                                 std::cout << std::endl;
-                                parseTimeCode(timeCodeSeen);
+                                if (timed && Clock::now() >= deadline)
+                                {
+                                    std::cerr << "Timed out waiting for a valid WWV frame.\n";
+                                    return 1;
+                                }
+                                if (printTimeCode(timeCodeSeen, localMarker))
+                                {
+                                    if (!std::cout)
+                                        return 1;
+                                    if (timed)
+                                        return 0;
+                                    decoded = true;
+                                }
+                                else
+                                    std::cerr << "Invalid WWV date or time.\n";
                                 timeCodeSeen.clear();
                                 
                                 currentState = WAITING_FOR_BEGINNING;
@@ -446,10 +592,15 @@ int main()
             ng.release_threshold(noiseLevelDB);
         }
         
-        fflush(stdout);
+        if (std::fflush(stdout) == EOF)
+            return 1;
     }
     
-    //fclose(fp);
-    
-    return 0;
+    if (!decoded)
+    {
+        std::cerr << (timed && Clock::now() >= deadline
+            ? "Timed out waiting for a valid WWV frame.\n"
+            : "Audio input ended before a valid WWV frame was decoded.\n");
+    }
+    return decoded ? 0 : 1;
 }
