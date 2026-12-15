@@ -1,6 +1,6 @@
 # wwv_ntp_source
 
-This is a simple tool to decode WWV/WWVH signal to feed into NTP/Chrony. 
+This tool decodes the UTC date and time broadcast by WWV and WWVH.
 
 ## Prerequisites
 
@@ -52,36 +52,24 @@ Time (UTC): 2:45
 The above execution of `rtl_fm` tunes a RTL-SDR or similar to 10 MHz AM (one of the 
 frequencies used by WWV/WWVH) and feeds the audio to this tool at 8 KHz sample rate.
 
-Use `--timeout SECONDS` to exit after the first valid decoded frame, with a
-maximum wait in positive integer seconds. The deadline includes time spent waiting
-for audio on stdin. For example, with the receiver tuned to WWV in AM mode:
+### Optional capture and clock setting
+
+With PipeWire development headers available at build time, `wwv` can capture
+directly from a named source. Tune the receiver to WWV in AM and run:
 
 ```bash
-parec --raw --device=flex1500-client-rx --rate=8000 --format=s16le --channels=1 |
-  ./build/src/wwv --timeout 300
+./build/src/wwv --pipewire flex1500-client-rx --timeout 300 \
+  --fade-recovery --combine-partials --what-if
 ```
 
-The decoder exits with status `0` after printing the first valid date and time.
-It exits with status `1` if the deadline expires, the input ends before a valid
-frame, or an error occurs. Without the option, it keeps decoding until stdin
-closes and returns `0` if it decoded at least one valid frame, or `1` otherwise.
+`--timeout` limits how long the decoder waits for a valid result.
+`--fade-recovery` continues through unreadable bits, and `--combine-partials`
+can recover a unique timestamp from multiple incomplete frames. `--what-if`
+shows the estimated clock offset.
 
-### Preview the clock offset
-
-Add `--what-if` to report the raw WWV-minus-system-clock offset for each valid
-frame. It works with or without `--timeout` and does not connect to Chrony or
-set the system clock.
-
-```bash
-parec --raw --device=flex1500-client-rx --rate=8000 --format=s16le --channels=1 |
-  ./build/src/wwv --timeout 300 --what-if
-```
-
-A negative offset means the system clock appears ahead of WWV. The local marker
-timestamp is estimated from when PCM reaches stdin. RF propagation, receiver
-and network delays, audio buffering, and marker detection all affect the
-estimate. Use live PCM paced at 8 kHz for this mode. A recording piped at full
-speed does not provide a meaningful clock comparison.
+To set the system clock once from live audio, replace `--what-if` with
+`--set-clock` and run with clock-setting privileges. Use both flags together
+to preview the update.
 
 ### Remaining work
 
