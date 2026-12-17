@@ -1,6 +1,6 @@
 # wwv_ntp_source
 
-This is a simple tool to decode WWV/WWVH signal to feed into NTP/Chrony. 
+This tool decodes the UTC date and time broadcast by WWV and WWVH.
 
 ## Prerequisites
 
@@ -51,6 +51,25 @@ Time (UTC): 2:45
 
 The above execution of `rtl_fm` tunes a RTL-SDR or similar to 10 MHz AM (one of the 
 frequencies used by WWV/WWVH) and feeds the audio to this tool at 8 KHz sample rate.
+
+### Optional capture and clock setting
+
+With PipeWire development headers available at build time, `wwv` can capture
+directly from a named source. Tune the receiver to WWV in AM and run:
+
+```bash
+./build/src/wwv --pipewire flex1500-client-rx --timeout 300 \
+  --fade-recovery --combine-partials --what-if
+```
+
+`--timeout` limits how long the decoder waits for a valid result.
+`--fade-recovery` continues through unreadable bits, and `--combine-partials`
+can recover a unique timestamp from multiple incomplete frames. `--what-if`
+shows the estimated clock offset.
+
+To set the system clock once from live audio, replace `--what-if` with
+`--set-clock` and run with clock-setting privileges. Use both flags together
+to preview the update.
 
 ### Remaining work
 
